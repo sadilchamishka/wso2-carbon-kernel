@@ -23,6 +23,7 @@ import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 import org.wso2.carbon.user.core.exceptions.HashProviderException;
+import org.wso2.carbon.user.core.exceptions.PasswordHashingClientException;
 import org.wso2.carbon.user.core.internal.UserStoreMgtDataHolder;
 
 import java.io.File;
@@ -40,8 +41,11 @@ import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.wso2.carbon.user.core.UserCoreConstants.RealmConfig.ENABLE_SELF_DESCRIBING_PASSWORD_HASH;
+import static org.wso2.carbon.user.core.UserCoreConstants.RealmConfig.LEGACY_PASSWORD_HASH_ALGORITHM_PROPERTIES;
+import static org.wso2.carbon.user.core.UserCoreConstants.RealmConfig.LEGACY_PASSWORD_HASH_DIGEST_FUNCTION;
 import static org.wso2.carbon.user.core.UserCoreConstants.RealmConfig.PASSWORD_HASH_ALGORITHM_PROPERTIES;
 import static org.wso2.carbon.user.core.UserCoreConstants.RealmConfig.PASSWORD_HASH_DIGEST_FUNCTION;
+import static org.wso2.carbon.user.core.UserCoreConstants.RealmConfig.PASSWORD_HASH_METHOD_PLAIN_TEXT;
 
 public class PasswordHashProcessorTest {
 
@@ -145,11 +149,126 @@ public class PasswordHashProcessorTest {
     }
 
     @Test
-    public void testValueNotInFormatIsRejected() throws Exception {
+    public void testDisabledVerifiesSelfDescribingHash() throws Exception {
 
+        // Stored with the format on, then verified after it was turned off and the algorithm changed.
+        String stored = processor("SHA-256", null, true).hashPassword(PASSWORD, SALT);
+        PasswordHashProcessor disabled =
+                processor(IteratedHashProviderFactory.ALGORITHM, "{\"iterations\":\"3\"}", false);
+
+        assertTrue(disabled.validatePassword(PASSWORD, stored, SALT));
+        assertFalse(disabled.validatePassword("wrong", stored, SALT));
+    }
+
+    @Test(expectedExceptions = PasswordHashingClientException.class,
+            expectedExceptionsMessageRegExp = "The password hash algorithm UNKNOWN-ALGORITHM is not available.")
+    public void testUnavailableRecordedAlgorithmIsReported() throws Exception {
+
+        // Failing as a wrong password would lock out users over a configuration problem.
+        processor("SHA-256", null, true).validatePassword(PASSWORD,
+                new PasswordHash("UNKNOWN-ALGORITHM", "aGFzaA==", null).format(), SALT);
+    }
+
+    @Test
+    public void testValueNotInFormatVerifiesWithCurrentConfig() throws Exception {
+
+        // Stored while the format was off, then verified with the format on.
         String plainHash = processor("SHA-256", null, false).hashPassword(PASSWORD, SALT);
+        PasswordHashProcessor processor = processor("SHA-256", null, true);
 
-        assertFalse(processor("SHA-256", null, true).validatePassword(PASSWORD, plainHash, SALT));
+        assertTrue(processor.validatePassword(PASSWORD, plainHash, SALT));
+        assertFalse(processor.validatePassword("wrong", plainHash, SALT));
+    }
+
+    @Test
+    public void testValueNotInFormatVerifiesWithLegacyAlgorithm() throws Exception {
+
+        // Stored as SHA-256 before the format; the configured algorithm has changed since.
+        String plainHash = processor("SHA-256", null, false).hashPassword(PASSWORD, SALT);
+        PasswordHashProcessor withoutLegacy =
+                processor(IteratedHashProviderFactory.ALGORITHM, "{\"iterations\":\"3\"}", true);
+        assertFalse(withoutLegacy.validatePassword(PASSWORD, plainHash, SALT));
+
+        Map<String, String> config = new HashMap<>();
+        config.put(PASSWORD_HASH_DIGEST_FUNCTION, IteratedHashProviderFactory.ALGORITHM);
+        config.put(PASSWORD_HASH_ALGORITHM_PROPERTIES, "{\"iterations\":\"3\"}");
+        config.put(ENABLE_SELF_DESCRIBING_PASSWORD_HASH, "true");
+        config.put(LEGACY_PASSWORD_HASH_DIGEST_FUNCTION, "SHA-256");
+        PasswordHashProcessor withLegacy = new PasswordHashProcessor(config);
+
+        assertTrue(withLegacy.validatePassword(PASSWORD, plainHash, SALT));
+        assertFalse(withLegacy.validatePassword("wrong", plainHash, SALT));
+    }
+
+    @Test
+    public void testValueNotInFormatVerifiesWithConfiguredParametersOfLegacyAlgorithm() throws Exception {
+
+        // Stored with non-default parameters before the format; the legacy algorithm is the configured one.
+        String plainHash = processor(IteratedHashProviderFactory.ALGORITHM, "{\"iterations\":\"3\"}", false)
+                .hashPassword(PASSWORD, SALT);
+
+        Map<String, String> config = new HashMap<>();
+        config.put(PASSWORD_HASH_DIGEST_FUNCTION, IteratedHashProviderFactory.ALGORITHM);
+        config.put(PASSWORD_HASH_ALGORITHM_PROPERTIES, "{\"iterations\":\"3\"}");
+        config.put(ENABLE_SELF_DESCRIBING_PASSWORD_HASH, "true");
+        config.put(LEGACY_PASSWORD_HASH_DIGEST_FUNCTION, IteratedHashProviderFactory.ALGORITHM);
+        PasswordHashProcessor processor = new PasswordHashProcessor(config);
+
+        assertTrue(processor.validatePassword(PASSWORD, plainHash, SALT));
+        assertFalse(processor.validatePassword("wrong", plainHash, SALT));
+    }
+
+    @Test
+    public void testValueNotInFormatVerifiesWithLegacyParametersAfterAlgorithmChange() throws Exception {
+
+        // Stored with non-default parameters before the format; the configured algorithm has changed since.
+        String plainHash = processor(IteratedHashProviderFactory.ALGORITHM, "{\"iterations\":\"3\"}", false)
+                .hashPassword(PASSWORD, SALT);
+        PasswordHashProcessor processor = legacyProcessor("SHA-256", null, "{\"iterations\":\"3\"}");
+
+        assertTrue(processor.validatePassword(PASSWORD, plainHash, SALT));
+        assertFalse(processor.validatePassword("wrong", plainHash, SALT));
+    }
+
+    @Test
+    public void testValueNotInFormatVerifiesWithLegacyParametersAfterParameterChange() throws Exception {
+
+        // Stored with non-default parameters before the format; the configured parameters have changed since.
+        String plainHash = processor(IteratedHashProviderFactory.ALGORITHM, "{\"iterations\":\"3\"}", false)
+                .hashPassword(PASSWORD, SALT);
+        PasswordHashProcessor processor = legacyProcessor(IteratedHashProviderFactory.ALGORITHM,
+                "{\"iterations\":\"5\"}", "{\"iterations\":\"3\"}");
+
+        assertTrue(processor.validatePassword(PASSWORD, plainHash, SALT));
+        assertFalse(processor.validatePassword("wrong", plainHash, SALT));
+    }
+
+    @Test
+    public void testEnabledWithoutDigestRecordsPlainText() throws Exception {
+
+        // Without a digest function the password is stored as it is.
+        PasswordHashProcessor processor = processor(null, null, true);
+        String stored = processor.hashPassword(PASSWORD, SALT);
+
+        PasswordHash hash = PasswordHash.parse(stored);
+        assertNotNull(hash);
+        assertEquals(hash.getAlgorithm(), PASSWORD_HASH_METHOD_PLAIN_TEXT);
+        assertTrue(processor.validatePassword(PASSWORD, stored, SALT));
+        assertFalse(processor.validatePassword("wrong", stored, SALT));
+        assertFalse(processor.isUpgradeRequired(stored));
+    }
+
+    @Test
+    public void testIsUpgradeRequired() throws Exception {
+
+        PasswordHashProcessor processor =
+                processor(IteratedHashProviderFactory.ALGORITHM, "{\"iterations\":\"3\"}", true);
+
+        assertFalse(processor.isUpgradeRequired(processor.hashPassword(PASSWORD, SALT)));
+        assertTrue(processor.isUpgradeRequired(processor("SHA-256", null, false).hashPassword(PASSWORD, SALT)));
+        assertTrue(processor.isUpgradeRequired(processor("SHA-256", null, true).hashPassword(PASSWORD, SALT)));
+        assertTrue(processor.isUpgradeRequired(processor(IteratedHashProviderFactory.ALGORITHM,
+                "{\"iterations\":\"5\"}", true).hashPassword(PASSWORD, SALT)));
     }
 
     private static PasswordHashProcessor processor(String digest, String properties, boolean selfDescribing)
@@ -161,6 +280,21 @@ public class PasswordHashProcessorTest {
             config.put(PASSWORD_HASH_ALGORITHM_PROPERTIES, properties);
         }
         config.put(ENABLE_SELF_DESCRIBING_PASSWORD_HASH, String.valueOf(selfDescribing));
+        return new PasswordHashProcessor(config);
+    }
+
+    // The format on, with the hashes stored before it made with ITERATED-SHA-256 and the given parameters.
+    private static PasswordHashProcessor legacyProcessor(String digest, String properties, String legacyProperties)
+            throws Exception {
+
+        Map<String, String> config = new HashMap<>();
+        config.put(PASSWORD_HASH_DIGEST_FUNCTION, digest);
+        if (properties != null) {
+            config.put(PASSWORD_HASH_ALGORITHM_PROPERTIES, properties);
+        }
+        config.put(ENABLE_SELF_DESCRIBING_PASSWORD_HASH, "true");
+        config.put(LEGACY_PASSWORD_HASH_DIGEST_FUNCTION, IteratedHashProviderFactory.ALGORITHM);
+        config.put(LEGACY_PASSWORD_HASH_ALGORITHM_PROPERTIES, legacyProperties);
         return new PasswordHashProcessor(config);
     }
 
